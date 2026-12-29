@@ -1,3 +1,4 @@
+import { scrypt as nodeScrypt } from 'node:crypto';
 import QRCode from '../vendor/QRCode/index.js';
 import QRLevel from '../vendor/QRCode/QRErrorCorrectLevel.js';
 
@@ -9,20 +10,40 @@ const randomHex = n => hex(crypto.getRandomValues(new Uint8Array(n)));
 const token = () => randomHex(24);
 const code = () => randomHex(4).toUpperCase();
 async function digest(v) { return hex(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(v)))); }
-// PBKDF2 is intentionally used over plain SHA-256; WebCrypto supports PBKDF2 in Workers Free.
-// Each salt is random, and each password check uses the same cost.
-async function passwordHash(v){
- const salt = randomHex(16), key = await crypto.subtle.importKey('raw',enc.encode(v),'PBKDF2',false,['deriveBits']);
- const bits = await crypto.subtle.deriveBits({name:'PBKDF2',salt:enc.encode(salt),iterations:210000,hash:'SHA-256'},key,256);
- return 'p2:'+salt+':'+hex(new Uint8Array(bits));
+// Cloudflare production limits WebCrypto PBKDF2 to 100,000 iterations.
+// Use the native, memory-hard Node-compatible scrypt implementation for new hashes.
+// Preserve verification of older PBKDF2 records for backwards compatibility.
+const SCRYPT_OPTIONS = {N: 16384, r: 8, p: 1, maxmem: 32 * 1024 * 1024};
+function deriveScrypt(value,salt){
+ return new Promise((resolve,reject)=>{
+  nodeScrypt(value, salt, 32, SCRYPT_OPTIONS,(error,key)=>error?reject(error):resolve(new Uint8Array(key)));
+ });
 }
-async function verify(v,stored){
- if(typeof v!=='string'||v.length>128||typeof stored!=='string')return false;
- const parts=stored.split(':');if(parts.length!==3||parts[0]!=='p2'||!/^[a-f0-9]{32}$/.test(parts[1])||!/^[a-f0-9]{64}$/.test(parts[2]))return false;
- const key=await crypto.subtle.importKey('raw',enc.encode(v),'PBKDF2',false,['deriveBits']);
- const actual=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:enc.encode(parts[1]),iterations:210000,hash:'SHA-256'},key,256));
- const expected=parts[2].match(/../g).map(h=>parseInt(h,16));let difference=0;
- for(let i=0;i<32;i++)difference|=actual[i]^expected[i];return difference===0;
+async function passwordHash(value){
+ const salt = randomHex(16);
+ return 'sc1:'+salt+':'+hex(await deriveScrypt(value,salt));
+}
+function equalHex(actual,stored){
+ if(!/^[a-f0-9]{64}$/.test(stored))return false;
+ const expected=stored.match(/../g).map(h=>parseInt(h,16));
+ let difference=0;for(let i=0;i<32;i++)difference|=actual[i]^expected[i];
+ return difference===0;
+}
+async function verify(value,stored){
+ if(typeof value!=='string'||value.length>128||typeof stored!=='string')return false;
+ const parts=stored.split(':');
+ if(parts.length!==3||!/^[a-f0-9]{32}$/.test(parts[1]))return false;
+ if(parts[0]==='sc1')return equalHex(await deriveScrypt(value,parts[1]),parts[2]);
+ if(parts[0]==='p2'){
+  // Legacy verification: these hashes predate the Cloudflare production fix.
+  // If Cloudflare refuses the iteration count, fail closed.
+  try {
+   const key=await crypto.subtle.importKey('raw',enc.encode(value),'PBKDF2',false,['deriveBits']);
+   const result=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',salt:enc.encode(parts[1]),iterations:210000,hash:'SHA-256'},key,256));
+   return equalHex(result,parts[2]);
+  }catch{return false;}
+ }
+ return false;
 }
 const sel=(db,sql,...p)=>db.prepare(sql).bind(...p).first();
 const rows=async(db,sql,...p)=>(await db.prepare(sql).bind(...p).all()).results;
